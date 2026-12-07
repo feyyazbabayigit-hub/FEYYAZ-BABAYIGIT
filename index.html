@@ -7746,6 +7746,90 @@ const exists = appData.categoriesData[catName].some(
     throw new Error(`Yedek oluşturulamadı: ${errorMessage}`);
   }
 }
+
+// Finansal olmayan modül verileri: yedekte isteğe bağlı, finansal geri alma akışından bağımsız
+const MODULE_BACKUP_KEYS = [
+  'insaTakip_planningMaterials',
+  'insaTakip_planningMainBudget',
+  'insaTakip_constructionProgress',
+  'insaTakip_agendaEntries'
+];
+
+function isValidModuleBackupValue(key, rawValue) {
+  if (typeof rawValue !== 'string') return false;
+
+  if (key === 'insaTakip_planningMainBudget') {
+    const budgetValue = Number(rawValue);
+    return rawValue.trim() !== '' && Number.isFinite(budgetValue) && budgetValue >= 0;
+  }
+
+  let parsedValue;
+  try {
+    parsedValue = JSON.parse(rawValue);
+  } catch (parseErr) {
+    return false;
+  }
+
+  if (key === 'insaTakip_planningMaterials' || key === 'insaTakip_agendaEntries') {
+    return Array.isArray(parsedValue) &&
+      parsedValue.every(item => item && typeof item === 'object' && !Array.isArray(item));
+  }
+
+  if (key === 'insaTakip_constructionProgress') {
+    return parsedValue !== null && typeof parsedValue === 'object';
+  }
+
+  return false;
+}
+
+// Depodaki modül verilerini belleğe yeniden okur ve ilgili ekranları yeniler (asla hata fırlatmaz).
+// Okuma hatasında ilgili bellek verisi KORUNUR; hata yalnızca console.error ile bildirilir.
+// Anahtar depoda yoksa bu hata değildir: varsayılan değer (0 / []) kullanılır.
+function reloadModuleDataFromStorage() {
+  try {
+    const savedMainBudget = localStorage.getItem('insaTakip_planningMainBudget');
+    if (savedMainBudget === null) {
+      planningMainBudget = 0;
+    } else {
+      const parsedMainBudget = parseFloat(savedMainBudget);
+      if (!Number.isFinite(parsedMainBudget)) {
+        throw new Error('Geçersiz planlama ana bütçesi değeri');
+      }
+      planningMainBudget = parsedMainBudget;
+    }
+  } catch (budgetErr) {
+    console.error('Planlama ana bütçesi depodan okunamadı, bellek değeri korundu:', budgetErr);
+  }
+
+  try {
+    const savedPlanningMat = localStorage.getItem('insaTakip_planningMaterials');
+    if (savedPlanningMat === null || savedPlanningMat === '') {
+      planningMaterials = [];
+    } else {
+      const parsedPlanningMat = JSON.parse(savedPlanningMat);
+      if (!Array.isArray(parsedPlanningMat)) {
+        throw new Error('Planlama malzemeleri dizi formatında değil');
+      }
+      planningMaterials = parsedPlanningMat;
+    }
+  } catch (materialsErr) {
+    console.error('Planlama malzemeleri depodan okunamadı, bellek değeri korundu:', materialsErr);
+  }
+
+  [
+    () => updateBudgetPlanningSummary(),
+    () => renderPlanningMaterialsTable(),
+    () => renderBudgetSimulationTrackingCards(),
+    () => window.initConstructionProgress(),
+    () => window.reloadAgendaEntries()
+  ].forEach(refresh => {
+    try {
+      refresh();
+    } catch (refreshErr) {
+      console.error('Modül ekranı yenilenemedi:', refreshErr);
+    }
+  });
+}
 function handleSystemImport(event) {
   const file = event.target.files[0];
   if (!file) return;
@@ -7871,7 +7955,11 @@ function handleSystemImport(event) {
       }
 
       const importedDataMap = parsedData.data;
-
+      // Finansal olmayan modül yedeklerini doğrula
+const moduleKeysToRestore = MODULE_BACKUP_KEYS.filter(key =>
+  Object.prototype.hasOwnProperty.call(importedDataMap, key) &&
+  isValidModuleBackupValue(key, importedDataMap[key])
+);
       for (const reqKey of requiredKeys) {
         if (!Object.prototype.hasOwnProperty.call(importedDataMap, reqKey)) {
           showToast('Hata: Yedek dosyasında zorunlu anahtar eksik!', 'error');
@@ -7971,7 +8059,17 @@ function handleSystemImport(event) {
       budgetTransactions = tempBudget;
       cariList = tempCari;
       activeCariId = null;
-
+            // Modül verileri: finansal geri yükleme doğrulandıktan sonra, bağımsız yazım
+      if (moduleKeysToRestore.length > 0) {
+        moduleKeysToRestore.forEach(key => {
+          try {
+            localStorage.setItem(key, importedDataMap[key]);
+          } catch (moduleWriteErr) {
+            console.error('Modül verisi geri yüklenemedi:', key, moduleWriteErr);
+          }
+        });
+        reloadModuleDataFromStorage();
+      }
       try {
         renderAll();
         showToast('Sistem verileri yedekten güvenle geri yüklendi.', 'success');
@@ -8078,8 +8176,8 @@ function resetSystemData() {
 
   // 2) Yedek uyarısı + açık onay
   const warningConfirmed = confirm(
-    "DİKKAT: Tüm sistem verileri (malzemeler, satın almalar, bütçe hareketleri, cari hesaplar, kategoriler, bütçe planlaması ve simülasyon verileri) silinecek.\n\n" +
-    "Bütçe planlaması ve simülasyon verileri uygulamanın yedeğine dahil değildir, silinirse geri yüklenemez.\n\n" +
+  "DİKKAT: Tüm sistem verileri (malzemeler, satın almalar, bütçe hareketleri, cari hesaplar, kategoriler, bütçe planlaması ve simülasyon verileri, ajanda kayıtları ve inşaat ilerlemesi) silinecek.\n\n" +
+   "Bütçe planlaması, ajanda ve inşaat ilerlemesi verileri yedeğe dahildir; ancak eski yedeklerde bulunmayabilir.\n\n" +
     "Devam etmeden önce mevcut verilerinizin yedeğini indirdiğinizden emin olun. Bu işlem geri alınamaz.\n\n" +
     "Devam etmek istiyor musunuz? (İptal derseniz işlem durdurulur)"
   );
@@ -8236,6 +8334,16 @@ function resetSystemData() {
     }
     return; // 7) Başarı mesajı gösterilmez
   }
+  // Ajanda / inşaat ilerlemesi: finansal sıfırlama başarıyla bittikten sonra temizle
+  ['insaTakip_constructionProgress', 'insaTakip_agendaEntries'].forEach(key => {
+    try {
+      localStorage.removeItem(key);
+    } catch (moduleClearErr) {
+      console.error('Modül verisi temizlenemedi:', key, moduleClearErr);
+    }
+  });
+
+  reloadModuleDataFromStorage();
 
   // Başarılı: veri kaydedildi, arayüz hatası rollback gerektirmez
   try {
@@ -11931,6 +12039,13 @@ function updateFilterButtons() {
   } else {
     initialize();
   }
+  
+    // Yedekten geri yükleme veya sıfırlama sonrası ajandayı yenile
+  window.reloadAgendaEntries = function () {
+    resetForm();
+    loadEntries();
+    renderEntries();
+  };
 
 })();
 
